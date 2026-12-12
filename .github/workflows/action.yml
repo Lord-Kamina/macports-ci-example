@@ -1,0 +1,175 @@
+name: Install MacPorts and some ports
+
+on:
+  # Run when called from other workflows
+  workflow_call:
+  push:
+    branches:
+      - master
+jobs:
+  Install_MacPorts:
+    name: Install Macports
+    runs-on: 'macos-26'
+    env:
+      MACOS_DEPS: >-
+        cairo
+        glib2
+        gnutar
+        pango
+        zstd
+    steps:
+      - name: Checkout Git
+        id: checkout_git
+        uses: actions/checkout@v6
+
+      - name: Install Macports
+        uses: Lord-Kamina/setup-macports@main
+        with:
+          parameters: ./.github/macports-settings.yml
+          enable-cache: 'false'
+
+      - name: Amend macports configuration
+        run: |
+          sudo port sync
+          echo macosx_deployment_target 15.0 | tee -a /opt/local/etc/macports/macports.conf
+          echo cxx_stdlib libc++ | tee -a /opt/local/etc/macports/macports.conf
+          echo buildmakejobs 0 | tee -a /opt/local/etc/macports/macports.conf
+          echo startupitem_type none | tee -a /opt/local/etc/macports/macports.conf
+          echo build_arch $(uname -m) | tee -a /opt/local/etc/macports/macports.conf
+
+      - name: Generate versions file for cache-key.
+        run: |
+          echo macOS $(sw_vers -productVersion | cut -f1 -d.) | tee "${{ github.workspace }}/cache-key.txt"
+          echo CPU Type: $(uname -m) | tee -a "${{ github.workspace }}/cache-key.txt"
+          echo Deployment target: 15.0 | tee -a "${{ github.workspace }}/cache-key.txt"
+
+          port info --fullname ${MACOS_DEPS} | \
+          grep -v -e'^--$' | cut -w -f2-3 | \
+          sed -E 's/@([[:digit:]]+)\.([[:digit:]]+)\.([[:digit:]]+){1}((\+|-)[a-zA-Z0-9_]+)*/@\1.\2/g' | \
+          tee -a "${{ github.workspace }}/cache-key.txt"
+
+          echo contents of cache-key-file:
+          cat "${{ github.workspace }}/cache-key.txt"
+
+      - name: Compute cache-key
+        id: cache-key
+        run: |
+          echo "computed_cache_key=macports-macos-26-${{ hashFiles('cache-key.txt') }}" >> $GITHUB_OUTPUT
+
+      - name: Try to restore cache
+        id: restore_cache
+        uses: Lord-Kamina/always-upload-cache/restore@refresh-cache
+        with:
+          # An exclusion only removes a path matched at the same depth, never its descendants, and a matched directory
+          # is archived whole. To leave out the ports tree (var/macports/sources), exclude var/macports and add its
+          # children back one level down. The ports tree must stay out: 'port sync' has already written it as root
+          # before the restore, so extracting it fails and the whole cache counts as missed. var/macports/home is the
+          # build user's home: macOS may create unreadable folders there (Keychains, ContainerManager) and break the save.
+          path: |
+            /opt/local/*/*
+            /Applications/MacPorts/
+            !/opt/local/etc/macports
+            !/opt/local/var/macports
+            /opt/local/var/macports/*
+            !/opt/local/var/macports/sources
+            !/opt/local/var/macports/home
+          key: '${{ steps.cache-key.outputs.computed_cache_key }}'
+
+      - name: Unlink Homebrew
+        run: |
+          brew unlink $(brew list --formula)
+          echo cmake: $(which cmake)
+
+      - name: Install Dependencies
+        # First, we install packages that are both direct dependencies of performous, as well as of other packages that we will eventually need.
+        # The idea is to build from source everything performous actually depends on to run (so, direct and transitive RUNTIME dependencies),
+        # and to install from packaged binaries everything else we need but not at runtime (i.e. cmake and various versions of python and/or compilers)
+
+        # The commented lines below are what I've arrived at as a monkeypatch for the default_variants issue.
+        run: |
+          . "${{ github.workspace}}/.github/try_binary_first.sh"
+          set -x
+
+          # sudo sed -i '' 's|+dbus|-dbus|g' $(port file glib2)
+
+          if [[ "${{ steps.restore_cache.outputs.cache-hit }}" == "true" ]]; then
+            echo "Installed but inactive ports: "
+            sudo port -v installed inactive
+            sudo port activate -f installed
+          fi
+
+          # sudo portindex /opt/local/var/macports/sources/rsync.macports.org/macports/release/tarballs/ports/
+
+          # sudo port -f uninstall dbus || true
+
+          echo buildfromsource ifneeded | sudo tee -a /opt/local/etc/macports/macports.conf
+          echo keeplogs yes | sudo tee -a /opt/local/etc/macports/macports.conf
+
+          sudo rm -rvf /opt/local/var/macports/build
+          sudo port -s install ${MACOS_DEPS}
+
+          echo "Installed ports: "
+          port installed
+
+          sudo port -v uninstall gcc* clang* llvm* || true
+          sudo port clean --all installed
+
+          # Deactivate everything but gnutar and zstd before caching, in order to reduce the cache size. It's easier to do it like this than actually manually excluding zstd and its dependencies.
+          sudo port -N rev-upgrade
+
+          # Try to prevent inactive dependencies
+          sudo port -v installed
+          sudo port -N activate active
+          sudo port setrequested gnutar
+          sudo port -N uninstall leaves and not glib2* || true
+          sudo port -N uninstall inactive || true
+          sudo port deactivate -f installed
+          sudo port activate -f gnutar zstd
+
+      - name: Get logs from last job
+        if: ${{ !cancelled() }}
+        id: get-logs
+        run: |
+          cd /opt/local/var/macports
+          tar -czf ${{ github.workspace }}/MacPorts-log-macos-26.tar.gz ./logs ./build
+          echo "log_path=${{ github.workspace }}/MacPorts-log-macos-26.tar.gz" >> $GITHUB_OUTPUT
+
+      - name: Clear extended attributes & fix weird permissions.
+        run: |
+          sudo find /opt/local/var -type d -a -perm 700 -ls -exec chmod 755 {} \;
+          sudo find /opt/local \( -not -perm -400 -o -not -perm -040 -o -not -perm -004 \) -exec chmod -v +r {} \; -ls
+          sudo xattr -c -rsv /opt/local
+
+      - name: Cache dependencies
+        uses: Lord-Kamina/always-upload-cache/save@refresh-cache
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          refresh-cache: true
+          # An exclusion only removes a path matched at the same depth, never its descendants, and a matched directory
+          # is archived whole. To leave out the ports tree (var/macports/sources), exclude var/macports and add its
+          # children back one level down. The ports tree must stay out: 'port sync' has already written it as root
+          # before the restore, so extracting it fails and the whole cache counts as missed. var/macports/home is the
+          # build user's home: macOS may create unreadable folders there (Keychains, ContainerManager) and break the save.
+          path: |
+            /opt/local/*/*
+            /Applications/MacPorts/
+            !/opt/local/etc/macports
+            !/opt/local/var/macports
+            /opt/local/var/macports/*
+            !/opt/local/var/macports/sources
+            !/opt/local/var/macports/home
+          key: '${{ steps.cache-key.outputs.computed_cache_key }}'
+
+      - name: Verify installed dependencies
+        run: |
+          sudo port activate -f installed
+          sudo port -v contents ${MACOS_DEPS}
+
+      - name: Upload logs
+        if: ${{ steps.get-logs.outputs.log_path != null && !cancelled() }}
+        id: upload-logs
+        uses: actions/upload-artifact@v7
+        with:
+          name: "MacPorts-log-macos-26.tar.gz"
+          path: "${{ steps.get-logs.outputs.log_path }}"

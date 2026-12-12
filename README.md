@@ -1,0 +1,2 @@
+This repo is just an attempt to illustrate what I think might be a bug in how MacPorts processes default variants.
+The action workflow is a bastardized attempt to simplify the overly complex real workflow.
